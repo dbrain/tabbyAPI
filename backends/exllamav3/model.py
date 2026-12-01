@@ -2178,14 +2178,15 @@ class ExllamaV3Container:
         self,
         request_id: str,
         input_ids: List[torch.Tensor],
-        label_ids: List[List[int]],
+        label_ids: List[Optional[List[int]]],
         split_at: Optional[int],
         path: str = "auto",
         batch: bool = True,
     ):
         """
         Logits of label_ids[i] at the position after prompt i, for /v1/systemone. Returns
-        ([{"logits": [float], "cached_tokens": int}], path_used).
+        ([{"logits": 1-D float tensor, "cached_tokens": int}], path_used). label_ids[i] = None
+        returns the whole vocabulary row, for callers that need the labels' share of it.
 
         The fast path is exllamav3's score-only job (exllamav3-patches/staging, Job.score_only):
         one forward per uncached span, no draft, no sampling, ahead of the pending queue. The stock
@@ -2215,7 +2216,20 @@ class ExllamaV3Container:
                 # from the last page-boundary checkpoint: slower for 2+ questions, closer to the stock path's
                 # numerics (see exllamav3-patches/staging README entry)
                 grouped = path != "fast-solo" and os.environ.get("EXL3_SYSTEMONE_GROUP", "1") != "0"
-                group = ScoreGroup(split_at) if grouped and split_at and len(input_ids) > 1 else None
+                # The engine keeps a group's state for later requests (exllamav3-patches/20). A group of 2+ splits
+                # its prefill at the state anyway, so keeping it is free; a single question would pay one more
+                # forward (~80 ms) to leave it, so it gets a group only once its state has been seen recently
+                keeps = getattr(getattr(self.generator, "generator", None), "score_state_cache_size", 0)
+                single_keep = False
+                if keeps and split_at and len(input_ids) == 1:
+                    key = hash(tuple(input_ids[0].flatten()[:split_at].tolist()))
+                    seen = self.__dict__.setdefault("_systemone_seen_states", OrderedDict())
+                    single_keep = key in seen
+                    seen[key] = None
+                    seen.move_to_end(key)
+                    while len(seen) > 256:
+                        seen.popitem(last = False)
+                group = ScoreGroup(split_at) if grouped and split_at and (len(input_ids) > 1 or single_keep) else None
                 # Every member reserves pages up to the longest prompt, so questions 2..N can run as one
                 # right-padded batched forward (exllamav3-patches/16, EXL3_SYSTEMONE_BATCH)
                 pad_to = max(t.shape[-1] for t in input_ids) if group is not None else None
@@ -2247,7 +2261,7 @@ class ExllamaV3Container:
                     if result is None:
                         raise CancelledError("score job ended without a result")
                     results.append({
-                        "logits": result["logits"].tolist(),
+                        "logits": result["logits"],
                         "cached_tokens": result.get("cached_tokens", 0),
                     })
                 return results, "fast"
@@ -2274,9 +2288,9 @@ class ExllamaV3Container:
                         last = r
                 if last is None or last.get("logits") is None:
                     raise CancelledError("generation ended without logits")
-                row = last["logits"][0, 0, :vocab].float()
+                row = last["logits"][0, 0, :vocab].float().cpu()
                 results.append({
-                    "logits": [row[t].item() for t in labels],
+                    "logits": row if labels is None else row[labels],
                     "cached_tokens": last.get("cached_tokens", 0),
                 })
             return results, "stock"

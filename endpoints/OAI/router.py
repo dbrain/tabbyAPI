@@ -35,6 +35,7 @@ from endpoints.OAI.types.embedding import EmbeddingsRequest, EmbeddingsResponse
 from endpoints.OAI.types.decisions import (
     DecisionRequest,
     DecisionResponse,
+    SystemOneRequest,
 )
 from endpoints.OAI.utils.common_ import load_inline_model
 from endpoints.OAI.utils.chat_completion import (
@@ -48,10 +49,11 @@ from endpoints.OAI.utils.completion import (
     stream_generate_completion,
 )
 from endpoints.OAI.utils.embeddings import get_embeddings
-from endpoints.OAI.utils.systemone import systemone_request
+from endpoints.OAI.utils.systemone import systemone_request as systemone_fast
 from endpoints.OAI.utils.decisions import (
     DecisionValidationError,
     generate_decisions,
+    generate_systemone,
 )
 
 
@@ -212,12 +214,6 @@ async def chat_completion_request(
         raise HTTPException(422, "/v1/chat/completions request cancelled by user.") from ex
 
 
-# System One decisions (llama.cpp-compatible /v1/systemone); see endpoints/OAI/utils/systemone.py
-@router.post("/v1/systemone", dependencies=[Depends(check_api_key)])
-async def systemone(request: Request):
-    return await systemone_request(request)
-
-
 # Decision endpoints: typed questions answered from the model's next-token
 # distribution at the answer position (see endpoints/OAI/utils/decisions.py)
 async def _answer_decisions(request: Request, model_name, route: str, generate):
@@ -265,6 +261,30 @@ async def decisions_request(request: Request, data: DecisionRequest) -> Decision
         data.model,
         "/v1/decisions",
         lambda req, dh: generate_decisions(data, req, dh),
+    )
+
+
+@router.post("/v1/systemone", dependencies=[Depends(check_api_key)])
+async def systemone_request(request: Request):
+    """
+    TypeSafe System One API: answer choice, score and noul questions about a
+    state, as llama.cpp and vLLM serve it.
+
+    Served by endpoints/OAI/utils/systemone.py (our prompt contract on exllamav3's
+    score-only jobs). x-systemone-impl: upstream runs upstream's implementation
+    instead, for A/B.
+    """
+
+    if (request.headers.get("x-systemone-impl") or "").lower() != "upstream":
+        return await systemone_fast(request)
+
+    data = SystemOneRequest.model_validate_json(await request.body())
+    xlogger.debug("[ENDPOINT] /v1/systemone", {"raw": await request.json()})
+    return await _answer_decisions(
+        request,
+        data.model,
+        "/v1/systemone",
+        lambda req, dh: generate_systemone(data, req, dh),
     )
 
 

@@ -19,6 +19,7 @@ import os
 import time
 import uuid
 
+import torch
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -180,6 +181,15 @@ def confidence(p: list[float]) -> float:
     return min(1.0, max(0.0, 1.0 - h / math.log(len(p))))
 
 
+def vocab_read(row: torch.Tensor, ids: list[int]) -> tuple[list[float], float, bool]:
+    """The label logits out of a whole-vocabulary row, the labels' total probability over the vocabulary
+    (label_mass) and whether the model's top token is a label."""
+    row = row.float()
+    lab = row[ids]
+    mass = torch.exp(lab - torch.logsumexp(row, 0)).sum().item()
+    return lab.tolist(), mass, int(row.argmax()) in ids
+
+
 def answer(q: dict, p: list[float]) -> dict:
     if q["type"] == "noul":
         return {"type": "noul", "noul": p[0]}
@@ -231,6 +241,9 @@ async def systemone_request(request: Request) -> JSONResponse:
     except Exception:
         return error_response(400, "request body is not valid JSON")
 
+    if (request.headers.get("x-systemone-impl") or "").lower() == "hybrid":
+        return await hybrid_request(request, body, t0)
+
     try:
         state, questions = parse_request(body)
     except SystemOneError as e:
@@ -267,6 +280,9 @@ async def systemone_request(request: Request) -> JSONResponse:
         labels = [label_token_ids(container, [label for label, _, _ in q["options"]]) for q in questions]
     except SystemOneError as e:
         return error_response(e.status, e.message)
+    # x-systemone-read: vocab reads each question's whole vocabulary row (one D2H copy of it) and adds
+    # upstream's diagnostics: label_mass, argmax_is_label. The probabilities do not change.
+    vocab = (request.headers.get("x-systemone-read") or os.environ.get("EXL3_SYSTEMONE_READ") or "").lower() == "vocab"
 
     path = (request.headers.get("x-systemone-path") or os.environ.get("EXL3_SYSTEMONE_PATH") or "auto").lower()
     # Test only: x-systemone-batch: 0 runs a group's questions one forward each (exllamav3-patches/16)
@@ -277,7 +293,9 @@ async def systemone_request(request: Request) -> JSONResponse:
         # they run ahead of every later decision; cancelling the task cancels the jobs
         results, used = await run_with_request_disconnect(
             request,
-            asyncio.create_task(container.systemone_score(request_id, ids, labels, split_at, path, batch)),
+            asyncio.create_task(container.systemone_score(
+                request_id, ids, [None] * len(labels) if vocab else labels, split_at, path, batch
+            )),
             "systemone request cancelled by the client",
         )
     except HTTPException:
@@ -289,8 +307,14 @@ async def systemone_request(request: Request) -> JSONResponse:
         return error_response(500, f"scoring failed: {e}")
 
     answers = {}
-    for q, r in zip(questions, results):
-        answers[q["id"]] = answer(q, probabilities(r["logits"], temperature))
+    diagnostics = {}
+    for q, r, lab in zip(questions, results, labels):
+        if vocab:
+            logits, mass, top = vocab_read(r["logits"], lab)
+            diagnostics[q["id"]] = {"label_mass": mass, "argmax_is_label": top}
+        else:
+            logits = r["logits"].tolist()
+        answers[q["id"]] = answer(q, probabilities(logits, temperature))
 
     input_tokens = sum(len(t) for t in id_lists)
     cached = sum(r.get("cached_tokens") or 0 for r in results)
@@ -298,8 +322,66 @@ async def systemone_request(request: Request) -> JSONResponse:
         f"systemone: {len(questions)} question(s) · prompt {input_tokens} tokens, {cached} cached · "
         f"{(time.perf_counter() - t0) * 1000:.0f} ms · {used} path"
     )
+    out = {
+        "model": container.model_dir.name,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
+    if vocab:
+        out["diagnostics"] = diagnostics
+    return JSONResponse(out)
+
+
+async def hybrid_request(request: Request, body, t0: float) -> JSONResponse:
+    """x-systemone-impl: hybrid, for A/B only: upstream's prompt (endpoints/OAI/utils/decisions.py,
+    rendered through the chat template), label sets and read, run on our score-only path."""
+    from endpoints.OAI.types.decisions import SystemOneRequest
+    from endpoints.OAI.utils import decisions as up
+
+    container = model.container
+    if container is None or not getattr(container, "loaded", False) or container.generator is None:
+        return error_response(503, "no model is loaded")
+    try:
+        data = SystemOneRequest.model_validate(body)
+        questions = up.build_systemone_questions(data.questions)
+        state = up.render_state(data.state) if data.state is not None else ""
+        tvars = up._decision_template_vars(container, data.chat_template_kwargs)
+        prompts = [
+            await up._render_prompt(container, up.question_content(state, q, data.instructions), tvars)
+            for q in questions
+        ]
+        groups = [up.label_groups(container, q) for q in questions]
+    except Exception as e:  # noqa: BLE001
+        return error_response(400, str(e))
+    add_bos = container.hf_model.add_bos_token()
+    ids = [container.tokenizer.encode(p, add_bos=add_bos, encode_special_tokens=True) for p in prompts]
+    id_lists = [t.flatten().tolist() for t in ids]
+    split_at = min(common_prefix(id_lists[0], t) for t in id_lists[1:]) if len(id_lists) > 1 else None
+    path = (request.headers.get("x-systemone-path") or os.environ.get("EXL3_SYSTEMONE_PATH") or "auto").lower()
+    request_id = f"systemone-{uuid.uuid4().hex[:12]}"
+    try:
+        results, used = await run_with_request_disconnect(
+            request,
+            asyncio.create_task(container.systemone_score(request_id, ids, [None] * len(ids), split_at, path)),
+            "systemone request cancelled by the client",
+        )
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        return error_response(500, f"scoring failed: {e}")
+    answers, diagnostics = {}, {}
+    for q, r, g in zip(questions, results, groups):
+        probs, mass, top = up.read_logits(r["logits"], g)
+        answers[q.id] = q.type.answer(q, probs, mass)
+        diagnostics[q.id] = {"label_mass": mass, "argmax_is_label": top}
+    input_tokens = sum(len(t) for t in id_lists)
+    xlogger.info(
+        f"systemone hybrid: {len(questions)} question(s) · prompt {input_tokens} tokens · "
+        f"{(time.perf_counter() - t0) * 1000:.0f} ms · {used} path"
+    )
     return JSONResponse({
         "model": container.model_dir.name,
         "answers": answers,
         "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        "diagnostics": diagnostics,
     })
