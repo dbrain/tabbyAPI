@@ -202,6 +202,9 @@ async def request_disconnect_loop(request: Request):
     """Polls for a starlette request disconnect."""
 
     while not await request.is_disconnected():
+        # is_disconnected() probes inside an anyio cancel scope, which can absorb a cancel meant for this task
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
         await asyncio.sleep(0.5)
 
 

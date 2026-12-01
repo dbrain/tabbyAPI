@@ -1,11 +1,13 @@
 """The disconnect wrapper owns and drains its two tasks when it exits."""
 
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from common.networking import run_with_request_disconnect
 
@@ -135,3 +137,24 @@ class RequestDisconnectLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.done())
         self.assertTrue(self.watch_task.done())
         self.assertEqual(self.finished, {"call", "watch"})
+
+    async def test_cancel_landing_inside_the_disconnect_probe_still_drains(self):
+        async def receive():
+            await asyncio.Event().wait()
+
+        async def call(turns):
+            await asyncio.sleep(0.02)
+            # Outlasts the poll interval, so the probe wakes within a few turns of this call ending
+            time.sleep(0.5)
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            return "result"
+
+        for turns in range(8):
+            with self.subTest(turns=turns):
+                task = asyncio.create_task(call(turns))
+                self.children.append(task)
+                request = Request({"type": "http"}, receive)
+                wrapper = asyncio.create_task(run_with_request_disconnect(request, task, "disconnected"))
+                self.children.append(wrapper)
+                self.assertEqual(await asyncio.wait_for(wrapper, 2), "result")
