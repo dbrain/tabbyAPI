@@ -282,7 +282,9 @@ def _encode(tokenizer, segmented, text, add_bos, encode_special_tokens, embeddin
         )
     ids = [tokenizer.bos_token_id] if add_bos and tokenizer.bos_token_id is not None else []
     for run, special in chat_segments.split(text):
-        ids += tokenizer.encode_special_or_unspecial(run, special, embeddings, len(ids))
+        ids += tokenizer.encode_special_or_unspecial(
+            run, special, embeddings, len(ids), plain=not special
+        )
     return torch.tensor(ids, dtype=torch.long).unsqueeze(0)
 
 
