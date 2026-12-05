@@ -354,7 +354,7 @@ async def hybrid_request(request: Request, body, t0: float) -> JSONResponse:
     except Exception as e:  # noqa: BLE001
         return error_response(400, str(e))
     add_bos = container.hf_model.add_bos_token()
-    ids = [container.tokenizer.encode(p, add_bos=add_bos, encode_special_tokens=True) for p in prompts]
+    ids = [container.encode_prompt(p, add_bos=add_bos) for p in prompts]
     id_lists = [t.flatten().tolist() for t in ids]
     split_at = min(common_prefix(id_lists[0], t) for t in id_lists[1:]) if len(id_lists) > 1 else None
     path = (request.headers.get("x-systemone-path") or os.environ.get("EXL3_SYSTEMONE_PATH") or "auto").lower()

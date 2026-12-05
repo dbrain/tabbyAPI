@@ -28,3 +28,14 @@ def test_tool_without_parameters_is_accepted():
     # Defaults are per instance, not shared
     dumped[0]["function"]["parameters"]["properties"]["x"] = 1
     assert "x" not in dumped[1]["function"]["parameters"]["properties"]
+
+
+def test_tool_dumps_in_openai_key_order():
+    # Templates render tools with tojson, which keeps key order: type first, as clients send it and as
+    # Qwen4's native encoder writes it
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "f"}}],
+    )
+
+    assert list(request.model_dump()["tools"][0]) == ["type", "function"]

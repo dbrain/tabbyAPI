@@ -15,6 +15,7 @@ from common.errors import (
     LoopDetectedError,
     LoopDetectedHTTPException,
 )
+from common import chat_segments
 from common.logger import xlogger
 import re
 
@@ -369,6 +370,21 @@ def _expose_reasoning(message: dict):
         message.pop("content", None)
 
 
+def _render_native(encoder, messages: List[dict], template_vars: dict) -> str:
+    try:
+        segments = encoder.encode(
+            messages,
+            template_vars.get("tools"),
+            add_generation_prompt=bool(template_vars.get("add_generation_prompt")),
+            enable_thinking=template_vars.get("enable_thinking"),
+            reasoning_effort=template_vars.get("reasoning_effort"),
+            preserve_thinking=template_vars.get("preserve_thinking", True),
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise TemplateError(str(exc)) from exc
+    return chat_segments.join(segments)
+
+
 async def format_messages_with_template(
     messages: List[ChatCompletionMessage],
     existing_template_vars: Optional[dict] = None,
@@ -440,6 +456,11 @@ async def format_messages_with_template(
     # Sort parallel tool results into tool call order for templates that
     # render them positionally
     _sort_tool_messages(message_dicts)
+
+    encoder = getattr(model.container, "chat_encoder", None)
+    if encoder is not None:
+        template_vars["messages"] = message_dicts
+        return _render_native(encoder, message_dicts, template_vars), mm_embeddings, template_vars
 
     # Get all special tokens
     special_tokens_dict = model.container.get_special_tokens()

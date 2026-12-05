@@ -347,6 +347,11 @@ model:
   # auto guesses by scanning the end of the templated prompt for an unclosed reasoning start token.
   start_in_reasoning: auto
 
+  # Render chat prompts with the model's native chat encoder instead of its Jinja template
+  # (default: auto, on when the model ships one). Qwen4 ships encoding_qwen4.py: it tokenizes
+  # message text with special tokens off, so text like <|im_end|> in a message stays text.
+  native_chat_encoder:
+
   # Parse tool calls that occur inside reasoning content (default: True).
   # If False, tool call tags inside a reasoning block are treated as plain reasoning text.
   tool_calls_in_reasoning: true

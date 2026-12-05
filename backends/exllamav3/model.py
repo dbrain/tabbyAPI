@@ -55,7 +55,9 @@ from common.errors import (
     LoopDetectedError,
     validate_context_requirements,
 )
+from common import chat_segments
 from common.logger import xlogger
+from common.qwen4_encoding import Qwen4ChatEncoder
 from common.metrics import MetricsManager
 from common.model_meta import read_model_meta
 from common.multimodal import MultimodalEmbeddingWrapper
@@ -270,11 +272,26 @@ class JobGroup:
                 await job.cancel()
 
 
+def _encode(tokenizer, segmented, text, add_bos, encode_special_tokens, embeddings):
+    if not (encode_special_tokens and segmented and chat_segments.is_segmented(text)):
+        return tokenizer.encode(
+            text,
+            add_bos=add_bos,
+            encode_special_tokens=encode_special_tokens,
+            embeddings=embeddings,
+        )
+    ids = [tokenizer.bos_token_id] if add_bos and tokenizer.bos_token_id is not None else []
+    for run, special in chat_segments.split(text):
+        ids += tokenizer.encode_special_or_unspecial(run, special, embeddings, len(ids))
+    return torch.tensor(ids, dtype=torch.long).unsqueeze(0)
+
+
 class ExllamaV3Container:
     """Model container for the ExLlamaV3 backend."""
 
     # Exposed model information
     model_dir: pathlib.Path = pathlib.Path("models")
+    chat_encoder: Optional[Qwen4ChatEncoder] = None
     draft_model_dir: Optional[pathlib.Path] = None
     prompt_template: Optional[PromptTemplate] = None
     tool_format: Optional[str] = None
@@ -395,6 +412,11 @@ class ExllamaV3Container:
         self.model = Model.from_config(self.config)
         self.tokenizer = Tokenizer.from_config(self.config)
         self.bos_token_id = self.find_bos_token()
+
+        # Qwen4 ships its native chat encoder beside a Jinja template kept for compatibility
+        native = (model_directory / "encoding_qwen4.py").exists()
+        if unwrap(kwargs.get("native_chat_encoder"), native):
+            self.chat_encoder = Qwen4ChatEncoder(None)
 
         # Set CPU offload layers
         self.config.infer_params.moe_cpu_offload = unwrap(kwargs.get("cpu_moe_offload_layers"), 0)
@@ -1559,12 +1581,10 @@ class ExllamaV3Container:
         embeddings passed in.
         """
 
+        segmented = getattr(self, "chat_encoder", None) is not None
         if embeddings:
-            return self.tokenizer.encode(
-                text,
-                add_bos=add_bos,
-                encode_special_tokens=encode_special_tokens,
-                embeddings=embeddings,
+            return _encode(
+                self.tokenizer, segmented, text, add_bos, encode_special_tokens, embeddings
             )
 
         # Containers are also built without __init__ in places
@@ -1578,12 +1598,7 @@ class ExllamaV3Container:
             cache.move_to_end(key)
             return ids
 
-        ids = self.tokenizer.encode(
-            text,
-            add_bos=add_bos,
-            encode_special_tokens=encode_special_tokens,
-            embeddings=[],
-        )
+        ids = _encode(self.tokenizer, segmented, text, add_bos, encode_special_tokens, [])
         cache[key] = ids
         while len(cache) > ENCODE_CACHE_ENTRIES:
             cache.popitem(last=False)

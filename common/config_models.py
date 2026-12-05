@@ -581,6 +581,15 @@ class ModelConfig(BaseConfigModel):
             "unclosed reasoning start token."
         ),
     )
+    native_chat_encoder: Optional[bool] = Field(
+        None,
+        description=(
+            "Render chat prompts with the model's native chat encoder instead of\n"
+            "its Jinja template (default: auto, on when the model ships one).\n"
+            "Qwen4 ships encoding_qwen4.py: it tokenizes message text with special\n"
+            "tokens off, so text like <|im_end|> in a message stays text."
+        ),
+    )
     tool_calls_in_reasoning: bool = Field(
         True,
         description=(
