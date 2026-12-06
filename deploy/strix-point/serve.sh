@@ -57,7 +57,8 @@ model:
   cache_mode: ${EXL3_CACHE_MODE:-FP16}
   chunk_size: 4096
   output_chunking: true
-  max_batch_size: 1
+  # 2 (2026-12-06, 2x28K): decode 24.5 -> 2x11.2 drafted (acceptance 65% -> 50%), 2x13 plain; prefill split, no gain
+  max_batch_size: ${EXL3_MAX_BATCH:-1}
   vision: true
   reasoning: true
   # prompts from the model's own encoder (encoding_qwen4.py, native_chat_encoder auto); replies: tool format auto-detects
